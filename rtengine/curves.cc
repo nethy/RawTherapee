@@ -3418,18 +3418,20 @@ void PerceptualToneCurve::BatchApply(const size_t start, const size_t end, float
 
         const float currentLum = state.yr * r + state.yg * g + state.yb * b;
         const float targetLum = lutToneCurve[currentLum];
+        const float averageLum = (r + g + b) / 3.f;
 
-        constexpr float diff = 4.f;
-        const float low = max(currentLum - diff, 0.f);
-        const float high = min(currentLum + diff, 65535.f);
-        const float slope = abs(lutToneCurve[high] - lutToneCurve[low]) / (high - low);
+        constexpr float diff = 16.f;
+        const float low = std::max(averageLum - diff, 0.f);
+        const float high = std::min(averageLum + diff, 65535.f);
+        const float slope = (lutToneCurve[high] - lutToneCurve[low]) / (high - low);
 
-        const float luminanceScale = targetLum / (currentLum == 0.f ? 1e-5f : currentLum);
-        float k = sqrt(slope * luminanceScale);
+        const float chromaDirection = slope < 0.f ? -1.f : 1.f;
+        const float luminanceScale = targetLum / std::max(currentLum, 0.1f);
+        float k = std::sqrt(luminanceScale * std::fabs(slope));
 
-        r = targetLum + k * (r - currentLum);
-        g = targetLum + k * (g - currentLum);
-        b = targetLum + k * (b - currentLum);
+        r = targetLum + k * chromaDirection * (r - currentLum);
+        g = targetLum + k * chromaDirection * (g - currentLum);
+        b = targetLum + k * chromaDirection * (b - currentLum);
 
         const float maximum = max(max(r, g), b);
         float max_k = 1.f;
