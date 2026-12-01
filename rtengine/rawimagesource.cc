@@ -64,7 +64,7 @@ float clipitc(float x)
     if (std::isnan(x)) {
         x = 0.1f;
     } else {
-        x = rtengine::LIM(x, 0.1f, 65534.9f);//White balance Itcwb - limit values 
+        x = rtengine::LIM(x, 0.1f, 65534.9f);//White balance Itcwb - limit values
     }
     return x;
 }
@@ -755,6 +755,41 @@ void RawImageSource::getWBMults(const ColorTemp &ctemp, const RAWParams &raw, st
     autoGainComp = camInitialGain / initialGain;
 }
 
+static inline void clipLow(float& r, float& g, float& b)
+{
+    const float lo = std::min({r, g, b});
+    if (lo < 0.0f) {
+        const float y = std::max(0.0f, (r + g + b) / 3.f);
+        const float hi = std::max(0.0f, std::max({r, g, b}));
+        const float k_y = y / (y - lo);
+        const float k_hi = hi / (hi - lo);
+        r = (y + k_y * (r - y) + hi + k_hi * (r - hi) + CLIP(r)) / 3.f;
+        g = (y + k_y * (g - y) + hi + k_hi * (g - hi) + CLIP(g)) / 3.f;
+        b = (y + k_y * (b - y) + hi + k_hi * (b - hi) + CLIP(b)) / 3.f;
+    }
+}
+
+static inline void clipHigh(float& r, float& g, float& b, float maxY)
+{
+    const float threshold = (maxY + MAXVALF) / 2.f;
+    const float y = (r + g + b) / 3.f;
+    if (y > threshold) {
+    // const float hi = std::max({r, g, b});
+    // if (hi > threshold) {
+        // const float y = std::min(maxVal, (r + g + b) / 3.f);
+        // const float lo = std::min(maxVal, std::min({r, g, b}));
+        // const float k_y = (maxVal - y) / (hi - y);
+        // const float k_lo = (maxVal - lo) / (hi - lo);
+        // r = (y + k_y * (r - y) + lo + k_lo * (r - lo) + CLIP(r)) / 3.f;
+        // g = (y + k_y * (g - y) + lo + k_lo * (g - lo) + CLIP(g)) / 3.f;
+        // b = (y + k_y * (b - y) + lo + k_lo * (b - lo) + CLIP(b)) / 3.f;
+        const float k_y = std::max(0.f, (maxY - y) / (maxY - threshold));
+        r = y + k_y * (r - y);
+        g = y + k_y * (g - y);
+        b = y + k_y * (b - y);
+    }
+}
+
 void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* image, const PreviewProps &pp, const ToneCurveParams &hrp, const RAWParams &raw)
 {
     assert(checkRawDataDimensions(rawData, *ri, W, H));
@@ -896,6 +931,8 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
     hlmax[1] = clmax[1] * gm;
     hlmax[2] = clmax[2] * bm;
 
+    const float hlave = (hlmax[0] + hlmax[1] + hlmax[2]) / 3.f;
+
     const float expcomp = std::pow(2, ri->getBaselineExposure());
     rm *= expcomp;
     gm *= expcomp;
@@ -905,7 +942,6 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
     rm /= area;
     gm /= area;
     bm /= area;
-
 
 #ifdef _OPENMP
     #pragma omp parallel if(!d1x)       // omp disabled for D1x to avoid race conditions (see Issue 1088 http://code.google.com/p/rawtherapee/issues/detail?id=1088)
@@ -947,9 +983,13 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
                         // are not clipped. We have to do that though as we only check pixel by pixel
                         // and don't know if this will transition into a clipped area, if so we need
                         // to clip also surrounding to make a good colour transition
-                        rtot = CLIP(rtot);
-                        gtot = CLIP(gtot);
-                        btot = CLIP(btot);
+                        // rtot = CLIP(rtot);
+                        // gtot = CLIP(gtot);
+                        // btot = CLIP(btot);
+
+                        // hybrid
+                        clipLow(rtot, btot, gtot);
+                        clipHigh(rtot, btot, gtot, hlave);
                     }
 
                     line_red[j] = rtot;
@@ -977,9 +1017,13 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
                     btot *= bm;
 
                     if (doClip) {
-                        rtot = CLIP(rtot);
-                        gtot = CLIP(gtot);
-                        btot = CLIP(btot);
+                        // rtot = CLIP(rtot);
+                        // gtot = CLIP(gtot);
+                        // btot = CLIP(btot);
+
+                        // hybrid
+                        clipLow(rtot, btot, gtot);
+                        clipHigh(rtot, btot, gtot, hlave);
                     }
 
                     line_red[j] = rtot;
@@ -2690,7 +2734,7 @@ void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, con
 /*
     Copyright (c) Ingo Weyrich  2020 (heckflosse67@gmx.de)
 */
-        
+
         if (ri->getSensorType() == ST_BAYER) {
             getMinValsBayer(rawData, ri->zeroIsBad());
         } else {
@@ -2792,7 +2836,7 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
             black_lev[2] = raw.xtranssensor.blackblue; //B
             black_lev[3] = raw.xtranssensor.blackgreen; //G2  (set, only used with a Bayer filter)
         }
- 
+
         isMono = RAWParams::XTransSensor::getMethodString(RAWParams::XTransSensor::Method::MONO) == raw.xtranssensor.method;
     }
 
@@ -6265,7 +6309,7 @@ void RawImageSource::ItcWB(bool extra, double &tempref, double &greenref, double
             if (settings->verbose) {
                 printf("size rgb loc - bfh=%i bfw=%i repref=%i\n", bfh, bfw, repref);
             }
-            
+
 #ifdef _OPENMP
             #pragma omp parallel for
 #endif
