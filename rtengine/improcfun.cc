@@ -106,69 +106,56 @@ void shadowToneCurve(const LUTf &shtonecurve, float *rtemp, float *gtemp, float 
     }
 }
 
-void highlightToneCurve(const LUTf &hltonecurve, float *rtemp, float *gtemp, float *btemp, int istart, int tH, int jstart, int tW, int tileSize, float exp_scale, float comp, float hlrange)
+void highlightToneCurve(const LUTf &hltonecurve, float *rtemp, float *gtemp, float *btemp, int istart, int tH, int jstart, int tW, int tileSize, float exp_scale, float comp, float hlrange, const double lumCoef[3])
 {
-
-#if (defined( __SSE2__ ) && defined( __x86_64__ )) || defined(RT_SIMDE)
-    vfloat threev = F2V(3.f);
-    vfloat maxvalfv = F2V(MAXVALF);
-#endif
-
+    const float yr = static_cast<float>(lumCoef[0]);
+    const float yg = static_cast<float>(lumCoef[1]);
+    const float yb = static_cast<float>(lumCoef[2]);
     for (int i = istart, ti = 0; i < tH; i++, ti++) {
         int j = jstart, tj = 0;
-#if (defined( __SSE2__ ) && defined( __x86_64__ )) || defined(RT_SIMDE)
-
-        for (; j < tW - 3; j += 4, tj += 4) {
-
-            vfloat rv = LVF(rtemp[ti * tileSize + tj]);
-            vfloat gv = LVF(gtemp[ti * tileSize + tj]);
-            vfloat bv = LVF(btemp[ti * tileSize + tj]);
-
-            //TODO: proper treatment of out-of-gamut colors
-            //float tonefactor = hltonecurve[(0.299f*r+0.587f*g+0.114f*b)];
-            vmask maxMask = vmaskf_ge(vmaxf(rv, vmaxf(gv, bv)), maxvalfv);
-
-            if (_mm_movemask_ps((vfloat)maxMask)) {
-                for (int k = 0; k < 4; ++k) {
-                    float r = rtemp[ti * tileSize + tj + k];
-                    float g = gtemp[ti * tileSize + tj + k];
-                    float b = btemp[ti * tileSize + tj + k];
-                    float tonefactor = ((r < MAXVALF ? hltonecurve[r] : CurveFactory::hlcurve(exp_scale, comp, hlrange, r)) +
-                                        (g < MAXVALF ? hltonecurve[g] : CurveFactory::hlcurve(exp_scale, comp, hlrange, g)) +
-                                        (b < MAXVALF ? hltonecurve[b] : CurveFactory::hlcurve(exp_scale, comp, hlrange, b))) / 3.f;
-
-                    // note: tonefactor includes exposure scaling, that is here exposure slider and highlight compression takes place
-                    rtemp[ti * tileSize + tj + k] = r * tonefactor;
-                    gtemp[ti * tileSize + tj + k] = g * tonefactor;
-                    btemp[ti * tileSize + tj + k] = b * tonefactor;
-                }
-            } else {
-                vfloat tonefactorv = (hltonecurve.cb(rv) + hltonecurve.cb(gv) + hltonecurve.cb(bv)) / threev;
-                // note: tonefactor includes exposure scaling, that is here exposure slider and highlight compression takes place
-                STVF(rtemp[ti * tileSize + tj], rv * tonefactorv);
-                STVF(gtemp[ti * tileSize + tj], gv * tonefactorv);
-                STVF(btemp[ti * tileSize + tj], bv * tonefactorv);
-            }
-        }
-
-#endif
-
         for (; j < tW; j++, tj++) {
 
             float r = rtemp[ti * tileSize + tj];
             float g = gtemp[ti * tileSize + tj];
             float b = btemp[ti * tileSize + tj];
+            float y  = yr * r + yg * g + yb * b;
 
-            //TODO: proper treatment of out-of-gamut colors
-            //float tonefactor = hltonecurve[(0.299f*r+0.587f*g+0.114f*b)];
-            float tonefactor = ((r < MAXVALF ? hltonecurve[r] : CurveFactory::hlcurve(exp_scale, comp, hlrange, r)) +
-                                (g < MAXVALF ? hltonecurve[g] : CurveFactory::hlcurve(exp_scale, comp, hlrange, g)) +
-                                (b < MAXVALF ? hltonecurve[b] : CurveFactory::hlcurve(exp_scale, comp, hlrange, b))) / 3.f;
+            // gamut clipping blacks
+            y = std::max(0.0f, y);
+            const float lo = std::min(r, std::min(g, b));
+            if (lo < 0.0f) {
+                const float k = std::min(k, y / (y - lo));
+                r = y + k * (r - y);
+                g = y + k * (g - y);
+                b = y + k * (b - y);
+            }
 
-            // note: tonefactor includes exposure scaling, that is here exposure slider and highlight compression takes place
-            rtemp[ti * tileSize + tj] = r * tonefactor;
-            gtemp[ti * tileSize + tj] = g * tonefactor;
-            btemp[ti * tileSize + tj] = b * tonefactor;
+            // reinhard tone mapping
+            float tonefactor = exp_scale;
+            if (exp_scale > 1.0f && y > 0.0f) {
+                const float y_norm = y / MAXVALF;
+                const float y_exp_norm = y_norm * exp_scale;
+                const float y_out_norm = (y_exp_norm + (y_exp_norm * y_exp_norm) / (exp_scale * exp_scale)) / (1.0f + y_exp_norm);
+                tonefactor = y_out_norm / y_norm;
+            }
+            r *= tonefactor;
+            g *= tonefactor;
+            b *= tonefactor;
+            y *= tonefactor;
+
+            // gamut clipping highlights
+            y = std::min(MAXVALF, y);
+            const float hi = std::max(r, std::max(g, b));
+            if (hi > MAXVALF) {
+                const float k = (MAXVALF - y) / (hi - y);
+                r = y + k * (r - y);
+                g = y + k * (g - y);
+                b = y + k * (b - y);
+            }
+
+            rtemp[ti * tileSize + tj] = r;
+            gtemp[ti * tileSize + tj] = g;
+            btemp[ti * tileSize + tj] = b;
         }
     }
 }
@@ -1215,9 +1202,9 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                             Jpro = SQR((10.f * Qpro) / wh);
                         }
 
-                    
+
                         hpro = hpro + attenuation_hue * huered;//rotation Red
-                        spro = spro * (1.f + (schrred / 100.f));//change Red saturation 
+                        spro = spro * (1.f + (schrred / 100.f));//change Red saturation
                         float Cp = (spro * spro * Qpro) / (1000000.f);//recalculate Chroma
                         Mpro = SQR(spro) * Qpro / 10000.f;//recalculate Mpro Colorfulness
                         Cpro = Cp * 100.f;
@@ -1228,7 +1215,7 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                         }
                     }
 
-                    if((hpro > 100.f && hpro <= 190)) {//Green CIECAM 
+                    if((hpro > 100.f && hpro <= 190)) {//Green CIECAM
                         if ((hasColCurvegreen)) {
                             jpgreen = true;
                             float Qq = Qpro * coefQ;
@@ -1245,9 +1232,9 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                         if (jpgreen) {
                             Jpro = SQR((10.f * Qpro) / wh);
                         }
-                    
+
                         hpro = hpro + attenuation_hue * huegreen;//Rotation Green
-                        spro = spro * (1.f + (schrgreen / 100.f));//change Green saturation 
+                        spro = spro * (1.f + (schrgreen / 100.f));//change Green saturation
                         float Cp = (spro * spro * Qpro) / (1000000.f);//Evaluate Chroma with Brightness Q and saturation
                         Mpro = SQR(spro) * Qpro / 10000.f;//recalculate Mpro Colorfulness
                         Cpro = Cp * 100.f;
@@ -1276,7 +1263,7 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                         }
 
                         hpro = hpro + attenuation_hue * hueblue;//Rotation Blue
-                        spro = spro * (1.f + (schrblue / 100.f));//change Blue saturation 
+                        spro = spro * (1.f + (schrblue / 100.f));//change Blue saturation
                         float Cp = (spro * spro * Qpro) / (1000000.f);
                         Mpro = SQR(spro) * Qpro / 10000.f;//recalculate Mpro Colorfulness
                         Cpro = Cp * 100.f;
@@ -1304,7 +1291,7 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                         if (hpro < 0.0f) {
                             hpro += 360.0f;    //hue
                         }
-                        
+
                     } else if (alg == 1)  {
                         // Lightness saturation
                         Jpro = CAMBrightCurveJ[Jpro * 327.68f]; //lightness CIECAM02 + contrast
@@ -1324,7 +1311,7 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                         if (hpro < 0.0f) {
                             hpro += 360.0f;    //hue
                         }
-                        
+
                     } else if (alg == 2) {
 
                         Qpro = CAMBrightCurveQ[(float)(Qpro * coefQ)] / coefQ;//brightness and contrast
@@ -1346,7 +1333,7 @@ void ImProcFunctions::ciecam_02float(CieImage* ncie, float adap, int pW, int pwb
                         if (hpro < 0.0f) {
                             hpro += 360.0f;    //hue
                         }
-                        
+
                     } else { /*if(alg == 3) */
                         Qpro = CAMBrightCurveQ[(float)(Qpro * coefQ)] / coefQ;   //brightness and contrast
 
@@ -2371,7 +2358,7 @@ void ImProcFunctions::rgbProc(Imagefloat* working, LabImage* lab, PipetteBuffer 
             chMixRR, chMixRG, chMixRB,
             chMixGR, chMixGG, chMixGB,
             chMixBR, chMixBG, chMixBB,
-            exp_scale, comp, hlrange, tone_curve_black](
+            exp_scale, comp, hlrange, wprof, tone_curve_black](
             int istart, int jstart, int tH, int tW,
             float *rtemp, float *gtemp, float *btemp) {
 
@@ -2402,7 +2389,7 @@ void ImProcFunctions::rgbProc(Imagefloat* working, LabImage* lab, PipetteBuffer 
                 }
             }
 
-            highlightToneCurve(hltonecurve, rtemp, gtemp, btemp, istart, tH, jstart, tW, TS, exp_scale, comp, hlrange);
+            highlightToneCurve(hltonecurve, rtemp, gtemp, btemp, istart, tH, jstart, tW, TS, exp_scale, comp, hlrange, wprof[1]);
 
             if (tone_curve_black != 0) {
                 shadowToneCurve(shtonecurve, rtemp, gtemp, btemp, istart, tH, jstart, tW, TS);
@@ -2522,23 +2509,7 @@ void ImProcFunctions::rgbProc(Imagefloat* working, LabImage* lab, PipetteBuffer 
                 }
 
                 if (params->toneCurve.clampOOG) {
-                    for (int i = istart, ti = 0; i < tH; i++, ti++) {
-                        for (int j = jstart, tj = 0; j < tW; j++, tj++) {
-                            // clip out of gamut colors, without distorting colour too bad
-                            float r = std::max(rtemp[ti * TS + tj], 0.f);
-                            float g = std::max(gtemp[ti * TS + tj], 0.f);
-                            float b = std::max(btemp[ti * TS + tj], 0.f);
-
-                            if (OOG(r) || OOG(g) || OOG(b)) {
-                                filmlike_clip(&r, &g, &b);
-                            }
-
-                            rtemp[ti * TS + tj] = r;
-                            gtemp[ti * TS + tj] = g;
-                            btemp[ti * TS + tj] = b;
-                        }
-                    }
-
+                    // already clipped in tiled_part_1
                 }
 
                 if (histToneCurveThr) {
@@ -2598,86 +2569,6 @@ void ImProcFunctions::rgbProc(Imagefloat* working, LabImage* lab, PipetteBuffer 
 
                 if (hasToneCurve2) {
                     customToneCurve(customToneCurve2, curveMode2, rtemp, gtemp, btemp, istart, tH, jstart, tW, TS, ptc2ApplyState);
-                }
-
-                if (editID == EUID_HSV_H || editID == EUID_HSV_S || editID == EUID_HSV_V) {
-                    for (int i = istart, ti = 0; i < tH; i++, ti++) {
-                        for (int j = jstart, tj = 0; j < tW; j++, tj++) {
-                            float h, s, v;
-                            Color::rgb2hsv(rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj], h, s, v);
-                            editWhateverTmp[ti * TS + tj] = h;
-                        }
-                    }
-                }
-
-                if (sat != 0 || hCurveEnabled || sCurveEnabled || vCurveEnabled) {
-                    const float satby100 = sat / 100.f;
-
-                    for (int i = istart, ti = 0; i < tH; i++, ti++) {
-                        for (int j = jstart, tj = 0; j < tW; j++, tj++) {
-                            float h, s, v;
-                            Color::rgb2hsvtc(rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj], h, s, v);
-                            h /= 6.f;
-
-                            if (sat > 0) {
-                                s = std::max(0.f, intp(satby100, 1.f - SQR(SQR(1.f - std::min(s, 1.0f))), s));
-                            } else { /*if (sat < 0)*/
-                                s *= 1.f + satby100;
-                            }
-
-                            //HSV equalizer
-                            if (hCurveEnabled) {
-                                h = (hCurve->getVal(h) - 0.5) * 2.0 + static_cast<double>(h);
-
-                                if (h > 1.0f) {
-                                    h -= 1.0f;
-                                } else if (h < 0.0f) {
-                                    h += 1.0f;
-                                }
-                            }
-
-                            if (sCurveEnabled) {
-                                //shift saturation
-                                float satparam = (sCurve->getVal(double (h)) - 0.5) * 2;
-
-                                if (satparam > 0.00001f) {
-                                    s = (1.f - satparam) * s + satparam * (1.f - SQR(1.f - min(s, 1.0f)));
-
-                                    if (s < 0.f) {
-                                        s = 0.f;
-                                    }
-                                } else if (satparam < -0.00001f) {
-                                    s *= 1.f + satparam;
-                                }
-
-                            }
-
-                            if (vCurveEnabled) {
-                                if (v < 0) {
-                                    v = 0;    // important
-                                }
-
-                                //shift value
-                                float valparam = vCurve->getVal(h) - 0.5;
-                                valparam *= (1.f - SQR(SQR(1.f - min(s, 1.0f))));
-
-                                if (valparam > 0.00001f) {
-                                    v = (1.f - valparam) * v + valparam * (1.f - SQR(1.f - min(v, 1.0f)));   // SQR (SQR  to increase action and avoid artifacts
-
-                                    if (v < 0) {
-                                        v = 0;
-                                    }
-                                } else {
-                                    if (valparam < -0.00001f) {
-                                        v *= (1.f + valparam);    //1.99 to increase action
-                                    }
-                                }
-
-                            }
-
-                            Color::hsv2rgbdcp(h * 6.f, s, v, rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj]);
-                        }
-                    }
                 }
 
                 if (editID == EUID_RGB_R) {
@@ -2792,6 +2683,86 @@ void ImProcFunctions::rgbProc(Imagefloat* working, LabImage* lab, PipetteBuffer 
 
                                 setUnlessOOG(rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj], r, g, b);
                             }
+                        }
+                    }
+                }
+
+                if (editID == EUID_HSV_H || editID == EUID_HSV_S || editID == EUID_HSV_V) {
+                    for (int i = istart, ti = 0; i < tH; i++, ti++) {
+                        for (int j = jstart, tj = 0; j < tW; j++, tj++) {
+                            float h, s, v;
+                            Color::rgb2hsv(rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj], h, s, v);
+                            editWhateverTmp[ti * TS + tj] = h;
+                        }
+                    }
+                }
+
+                if (sat != 0 || hCurveEnabled || sCurveEnabled || vCurveEnabled) {
+                    const float satby100 = sat / 100.f;
+
+                    for (int i = istart, ti = 0; i < tH; i++, ti++) {
+                        for (int j = jstart, tj = 0; j < tW; j++, tj++) {
+                            float h, s, v;
+                            Color::rgb2hsvtc(rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj], h, s, v);
+                            h /= 6.f;
+
+                            if (sat > 0) {
+                                s = std::max(0.f, intp(satby100, 1.f - SQR(SQR(1.f - std::min(s, 1.0f))), s));
+                            } else { /*if (sat < 0)*/
+                                s *= 1.f + satby100;
+                            }
+
+                            //HSV equalizer
+                            if (hCurveEnabled) {
+                                h = (hCurve->getVal(h) - 0.5) * 2.0 + static_cast<double>(h);
+
+                                if (h > 1.0f) {
+                                    h -= 1.0f;
+                                } else if (h < 0.0f) {
+                                    h += 1.0f;
+                                }
+                            }
+
+                            if (sCurveEnabled) {
+                                //shift saturation
+                                float satparam = (sCurve->getVal(double (h)) - 0.5) * 2;
+
+                                if (satparam > 0.00001f) {
+                                    s = (1.f - satparam) * s + satparam * (1.f - SQR(1.f - min(s, 1.0f)));
+
+                                    if (s < 0.f) {
+                                        s = 0.f;
+                                    }
+                                } else if (satparam < -0.00001f) {
+                                    s *= 1.f + satparam;
+                                }
+
+                            }
+
+                            if (vCurveEnabled) {
+                                if (v < 0) {
+                                    v = 0;    // important
+                                }
+
+                                //shift value
+                                float valparam = vCurve->getVal(h) - 0.5;
+                                valparam *= (1.f - SQR(SQR(1.f - min(s, 1.0f))));
+
+                                if (valparam > 0.00001f) {
+                                    v = (1.f - valparam) * v + valparam * (1.f - SQR(1.f - min(v, 1.0f)));   // SQR (SQR  to increase action and avoid artifacts
+
+                                    if (v < 0) {
+                                        v = 0;
+                                    }
+                                } else {
+                                    if (valparam < -0.00001f) {
+                                        v *= (1.f + valparam);    //1.99 to increase action
+                                    }
+                                }
+
+                            }
+
+                            Color::hsv2rgbdcp(h * 6.f, s, v, rtemp[ti * TS + tj], gtemp[ti * TS + tj], btemp[ti * TS + tj]);
                         }
                     }
                 }

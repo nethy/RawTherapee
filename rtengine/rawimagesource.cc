@@ -64,7 +64,7 @@ float clipitc(float x)
     if (std::isnan(x)) {
         x = 0.1f;
     } else {
-        x = rtengine::LIM(x, 0.1f, 65534.9f);//White balance Itcwb - limit values 
+        x = rtengine::LIM(x, 0.1f, 65534.9f);//White balance Itcwb - limit values
     }
     return x;
 }
@@ -942,14 +942,19 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
                     btot *= bm;
 
                     if (doClip) {
-                        // note: as hlmax[] can be larger than CLIP and we can later apply negative
-                        // exposure this means that we can clip away local highlights which actually
-                        // are not clipped. We have to do that though as we only check pixel by pixel
-                        // and don't know if this will transition into a clipped area, if so we need
-                        // to clip also surrounding to make a good colour transition
-                        rtot = CLIP(rtot);
-                        gtot = CLIP(gtot);
-                        btot = CLIP(btot);
+                        const float y = CLIP(imatrices.xyz_cam[1][0] * rtot + imatrices.xyz_cam[1][1] * gtot + imatrices.xyz_cam[1][2] * btot);
+                        const float lo = std::min(rtot, std::min(gtot, btot));
+                        const float hi = std::max(rtot, std::max(gtot, btot));
+                        float k = 1.0f;
+                        if (lo < 0.0f) {
+                            k = y / (y - lo);
+                        }
+                        if (hi > MAXVALF) {
+                            k = std::min(k, (MAXVALF - y) / (hi - y));
+                        }
+                        rtot = y + k * (rtot - y);
+                        gtot = y + k * (gtot - y);
+                        btot = y + k * (btot - y);
                     }
 
                     line_red[j] = rtot;
@@ -977,9 +982,19 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
                     btot *= bm;
 
                     if (doClip) {
-                        rtot = CLIP(rtot);
-                        gtot = CLIP(gtot);
-                        btot = CLIP(btot);
+                        const float y = CLIP(imatrices.xyz_cam[1][0] * rtot + imatrices.xyz_cam[1][1] * gtot + imatrices.xyz_cam[1][2] * btot);
+                        const float lo = std::min(rtot, std::min(gtot, btot));
+                        const float hi = std::max(rtot, std::max(gtot, btot));
+                        float k = 1.0f;
+                        if (lo < 0.0f) {
+                            k = y / (y - lo);
+                        }
+                        if (hi > MAXVALF) {
+                            k = std::min(k, (MAXVALF - y) / (hi - y));
+                        }
+                        rtot = y + k * (rtot - y);
+                        gtot = y + k * (gtot - y);
+                        btot = y + k * (btot - y);
                     }
 
                     line_red[j] = rtot;
@@ -2690,7 +2705,7 @@ void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, con
 /*
     Copyright (c) Ingo Weyrich  2020 (heckflosse67@gmx.de)
 */
-        
+
         if (ri->getSensorType() == ST_BAYER) {
             getMinValsBayer(rawData, ri->zeroIsBad());
         } else {
@@ -2792,7 +2807,7 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
             black_lev[2] = raw.xtranssensor.blackblue; //B
             black_lev[3] = raw.xtranssensor.blackgreen; //G2  (set, only used with a Bayer filter)
         }
- 
+
         isMono = RAWParams::XTransSensor::getMethodString(RAWParams::XTransSensor::Method::MONO) == raw.xtranssensor.method;
     }
 
@@ -6265,7 +6280,7 @@ void RawImageSource::ItcWB(bool extra, double &tempref, double &greenref, double
             if (settings->verbose) {
                 printf("size rgb loc - bfh=%i bfw=%i repref=%i\n", bfh, bfw, repref);
             }
-            
+
 #ifdef _OPENMP
             #pragma omp parallel for
 #endif

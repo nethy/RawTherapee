@@ -3417,11 +3417,23 @@ static inline float lerp(const float a, const float b, const float t)
     return a + t * (b - a);
 }
 
+static inline float smoothstepRange(const float x, const float lower, const float upper)
+{
+    assert(lower < upper);
 
-// Rational/Reinhard compression
+    if (x <= lower) {
+        return 0.f;
+    }
+    if (x >= upper) {
+        return 1.f;
+    }
+
+    return smoothstep((x - lower) / (upper - lower));
+}
+
 static inline float compress(const float x, const float knee, const float threshold)
 {
-    assert(threshold > knee);
+    assert(knee < threshold);
 
     if (x <= knee) {
         return x;
@@ -3429,6 +3441,25 @@ static inline float compress(const float x, const float knee, const float thresh
 
     const float t_dist = x - knee;
     return knee + t_dist / (1.f + t_dist / (threshold - knee));
+}
+
+static inline float smoothClip(const float x, const float low_knee, const float high_knee)
+{
+    if (x < low_knee) {
+        return 65535.f - compress(65535.f - x, 65535.f - low_knee, 65535.f);
+    }
+    if (x > high_knee) {
+        return compress(x, high_knee, 65535.f);
+    }
+    return x;
+}
+
+static inline float compressScale(const float scale, const float factor)
+{
+    if (scale > 1.0f) {
+        return 1.0f + (1.0f - factor) * (scale - 1.0f) + factor * (scale - 1.0f) / scale;
+    }
+    return scale;
 }
 
 static inline float getLuminance(const float r, const float g, const float b, const PerceptualToneCurveState &state)
@@ -3440,143 +3471,63 @@ void PerceptualToneCurve::BatchApply(const size_t start, const size_t end, float
 {
     assert(lutToneCurve);
 
-    constexpr float eps_y = 1e-3f;      // Unnormalized [0, 65535] luminance floor
-    constexpr float eps_c = 1e-5f;      // Normalized [0, ~1.22] colorfulness floor
-    constexpr float eps_c2 = eps_c * eps_c;
-    constexpr float maxValue = 65535.f;
+    constexpr float eps  = 1e-2f;
+    constexpr float eps2 = 1e-4f;
 
-    // Chroma blending and highlight roll-off parameters
-    constexpr float blend_midtone = 0.50f;      // 0.0 = k_y, 1.0 = k_film
-    constexpr float blend_highlight = 0.25f;    // 0.0 = k_y, 1.0 = k_film
-    constexpr float highlight_film_mix = 0.70f; // Per-channel shoulder blend in top highlights
-    constexpr float skin_hl_protection = 0.65f; // Suppresses yellow shift on skin highlights; 0.0 = off
-    constexpr float knee = 0.9f;               // Target-gamut soft-knee start
+    constexpr float chroma_compression = 0.25f; // chroma scale compression
+    constexpr float chroma_preserve    = 0.25f; // luminance chroma scale preservance
 
-    const float black = LIM<float>(lutToneCurve[0.f], 0.f, maxValue);
+    const float y_zero = lutToneCurve[0.f];
 
     for (size_t i = start; i < end; ++i) {
-        // Clamp negative excursions at 0.f; scale proportionally when above maxValue to preserve hue ratios
-        float r = std::max(0.f, rc[i]);
-        float g = std::max(0.f, gc[i]);
-        float b = std::max(0.f, bc[i]);
-
-        const float max_in = std::max({r, g, b});
-        if (max_in > maxValue) {
-            const float hdr_scale = maxValue / max_in;
-            r *= hdr_scale;
-            g *= hdr_scale;
-            b *= hdr_scale;
-        }
-
+        const float r = CLIP(rc[i]);
+        const float g = CLIP(gc[i]);
+        const float b = CLIP(bc[i]);
         const float y_in = getLuminance(r, g, b, state);
-        if (y_in < eps_y) {
-            setUnlessOOG(rc[i], gc[i], bc[i], black, black, black);
-            continue;
-        }
+        const float cr = r - y_in;
+        const float cg = g - y_in;
+        const float cb = b - y_in;
 
-        // Evaluate per-channel tone curve
-        const float r_film = lutToneCurve[r];
-        const float g_film = lutToneCurve[g];
-        const float b_film = lutToneCurve[b];
-        const float y_film = getLuminance(r_film, g_film, b_film, state);
+        const float r_std = lutToneCurve[r];
+        const float g_std = lutToneCurve[g];
+        const float b_std = lutToneCurve[b];
+        const float y_std = getLuminance(r_std, g_std, b_std, state);
+        const float cr_std = r_std - y_std;
+        const float cg_std = g_std - y_std;
+        const float cb_std = b_std - y_std;
 
-        // Scale chrominance along with the luminance
-        // Upper limit to avoid high values when y_in near 0
-        const float y_out = LIM<float>(y_film, 0.f, maxValue);
-        const float k_y = compress(y_out / y_in, 4.f, 6.f);
-
-        // Chrominance scale (k_film) of the film curve
-        // Least-squares directional projection for k_film (hue-twist invariant, smooth fallback to k_y)
-        const float cr_in = (r - y_in) / maxValue;
-        const float cg_in = (g - y_in) / maxValue;
-        const float cb_in = (b - y_in) / maxValue;
-
-        const float cr_film = (r_film - y_film) / maxValue;
-        const float cg_film = (g_film - y_film) / maxValue;
-        const float cb_film = (b_film - y_film) / maxValue;
-
-        const float dot_in_film = cr_in * cr_film + cg_in * cg_film + cb_in * cb_film;
-        const float norm2_in = cr_in * cr_in + cg_in * cg_in + cb_in * cb_in;
-        const float k_film = std::max(0.f, (dot_in_film + eps_c2 * k_y) / (norm2_in + eps_c2));
-
-        // Blend midtone boost vs. highlight roll-off and cap k so working channels stay >= 0 without hue shift
-        const float blend = (k_film > k_y) ? blend_midtone : blend_highlight;
-        float k = lerp(k_y, k_film, blend);
-
+        const float y_out = y_std;
+        const float k_y = std::fabs(y_out - y_zero) / std::max(y_in, eps);
+        const float max_in = std::max({r, g, b});
         const float min_in = std::min({r, g, b});
-        if (min_in < y_in) {
-            k = std::min(k, y_out / (y_in - min_in));
+        const float max_std = std::max({r_std, g_std, b_std});
+        const float min_std = std::min({r_std, g_std, b_std});
+        const float k_std = (max_std - min_std + eps) / (max_in - min_in + eps);
+        // const float norm2_in = cr * cr + cg * cg + cb * cb;
+        // const float norm2_std = cr_std * cr_std + cg_std * cg_std + cb_std * cb_std;
+        // const float k_std = std::sqrt((norm2_std + eps2) / (norm2_in + eps2));
+        const float k = lerp(k_std, k_y, chroma_preserve);
+
+        const float k_cmp = compressScale(k, chroma_compression);
+
+        float r_out = y_out + k_cmp * cr;
+        float g_out = y_out + k_cmp * cg;
+        float b_out = y_out + k_cmp * cb;
+
+        const float max_out = std::max({r_out, g_out, b_out});
+        const float min_out = std::min({r_out, g_out, b_out});
+        float w_clip = 0.0f;
+        if (max_out > 65535.0f) {
+            w_clip = (65535.0f - max_out) / (max_std - max_out);
         }
-        k = std::max(0.f, k);
-
-        r = y_out + k * (r - y_in);
-        g = y_out + k * (g - y_in);
-        b = y_out + k * (b - y_in);
-
-        // Peak-channel highlight shoulder transition with skin-hue protection
-        const float peak_film = std::max({y_out, r_film, g_film, b_film});
-        const float shoulder_norm = LIM<float>(peak_film / maxValue, 0.f, 1.f);
-
-        // Smooth rational bell centered on the skin hue sector (R > G > B, R-G ≈ G-B),
-        // tapering off for pure spectral yellows/reds where (r - b) / r approaches 1.0.
-        float skin_mask = 0.f;
-        if (r > g && g > b) {
-            const float hue_pos = (r - g) / (r - b + eps_y); // 0.0 = pure yellow, ~0.45 = skin, 1.0 = pure red
-            const float hue_dist = (hue_pos - 0.45f) / 0.20f; // skin tone hue_pos in [0.3, 0.65]
-            const float hue_bell = 1.f / (1.f + hue_dist * hue_dist);
-
-            const float purity = (r - b) / (r + eps_y);
-            const float purity_taper = LIM<float>((0.98f - purity) / 0.25f, 0.f, 1.f); // skin tone purity [0.2, 0.88]
-
-            skin_mask = hue_bell * purity_taper;
+        if (min_out < 0.0f) {
+            w_clip = std::max(w_clip, (0.0f - min_out) / (min_std - min_out));
         }
+        r_out = lerp(r_out, r_std, w_clip);
+        g_out = lerp(g_out, g_std, w_clip);
+        b_out = lerp(b_out, b_std, w_clip);
 
-        const float hl_weight = highlight_film_mix * shoulder_norm * shoulder_norm * (1.f - skin_hl_protection * skin_mask);
-
-        const float max_opp = std::max({r, g, b});
-        const float min_opp = std::min({r, g, b});
-        const float target_min = std::min({min_opp, r_film, g_film, b_film});
-        const float inv_span = 1.f / (max_opp - min_opp + eps_y);
-
-        const float r_target = lerp(target_min, r_film, smoothstep((r - min_opp) * inv_span));
-        const float g_target = lerp(target_min, g_film, smoothstep((g - min_opp) * inv_span));
-        const float b_target = lerp(target_min, b_film, smoothstep((b - min_opp) * inv_span));
-
-        r = lerp(r, r_target, hl_weight);
-        g = lerp(g, g_target, hl_weight);
-        b = lerp(b, b_target, hl_weight);
-
-        // Target-gamut-aware soft-knee compression
-        float rt = r;
-        float gt = g;
-        float bt = b;
-
-        if (!state.is_in_gamut) {
-            rt = state.to_gamut[0][0] * r + state.to_gamut[0][1] * g + state.to_gamut[0][2] * b;
-            gt = state.to_gamut[1][0] * r + state.to_gamut[1][1] * g + state.to_gamut[1][2] * b;
-            bt = state.to_gamut[2][0] * r + state.to_gamut[2][1] * g + state.to_gamut[2][2] * b;
-        }
-
-        // Measure excursion relative to y_out in target space (e >= 1.0 means outside target gamut)
-        const float max_t = std::max({rt, gt, bt});
-        const float min_t = std::min({rt, gt, bt});
-
-        const float e_max = std::max(0.f, (max_t - y_out) / std::max(maxValue - y_out, eps_y));
-        const float e_min = std::max(0.f, (y_out - min_t) / std::max(y_out, eps_y));
-        const float e = std::max(e_max, e_min);
-
-        if (e > knee) {
-            const float k_gamut = compress(e, knee, 1.f) / e;
-            r = lerp(y_out, r, k_gamut);
-            g = lerp(y_out, g, k_gamut);
-            b = lerp(y_out, b, k_gamut);
-        }
-
-        r = LIM<float>(r, 0.f, maxValue);
-        g = LIM<float>(g, 0.f, maxValue);
-        b = LIM<float>(b, 0.f, maxValue);
-
-        setUnlessOOG(rc[i], gc[i], bc[i], r, g, b);
+        setUnlessOOG(rc[i], gc[i], bc[i], CLIP(r_out), CLIP(g_out), CLIP(b_out));
     }
 }
 float PerceptualToneCurve::cf_range[2];
@@ -3588,13 +3539,30 @@ void PerceptualToneCurve::init()
 {
 }
 
+static inline float matrixDet3x3(const double m[3][3])
+{
+    return static_cast<float>(m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]));
+}
+
 void PerceptualToneCurve::initApplyState(PerceptualToneCurveState & state, const Glib::ustring &workingSpace) const
 {
-    const TMatrix working = ICCStore::getInstance()->workingSpaceMatrix(workingSpace);
+    const TMatrix workingRgbToXyzMatrix = ICCStore::getInstance()->workingSpaceMatrix(workingSpace);
+    const TMatrix srgbToXyzMatrix = ICCStore::getInstance()->workingSpaceMatrix("sRGB");
 
     for (int i = 0; i < 3; i++) {
-        state.y[i] = static_cast<float>(working[1][i]);
+        state.y[i] = static_cast<float>(workingRgbToXyzMatrix[1][i]);
     }
+
+    constexpr float baseKnee = 0.92f;
+    const float srgbDetXYZ = std::fabs(matrixDet3x3(srgbToXyzMatrix));
+    const float workingDetXYZ = std::fabs(matrixDet3x3(workingRgbToXyzMatrix));
+    const float linearGamutRatio = (workingDetXYZ > 1e-6f && srgbDetXYZ > 1e-6f)
+        ? std::cbrt(srgbDetXYZ / workingDetXYZ)
+        : 1.f;
+
+    state.gamutKnee = LIM<float>(baseKnee * linearGamutRatio, 0.35f, 0.95f);
 
     if (workingSpace == "sRGB") {
         state.is_in_gamut = true;
@@ -3611,7 +3579,7 @@ void PerceptualToneCurve::initApplyState(PerceptualToneCurveState & state, const
         for (int c = 0; c < 3; ++c) {
             double sum = 0.0;
             for (int k = 0; k < 3; ++k) {
-                sum += xyz_sRGB[r][k] * working[k][c];
+                sum += xyz_sRGB[r][k] * workingRgbToXyzMatrix[k][c];
             }
             state.to_gamut[r][c] = static_cast<float>(sum);
         }
