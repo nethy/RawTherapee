@@ -1814,6 +1814,7 @@ class PerceptualToneCurveState
 {
 public:
     float y[3];
+    float gamutKnee;
     float to_gamut[3][3];
     bool is_in_gamut;
 };

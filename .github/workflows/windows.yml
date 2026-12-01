@@ -2,7 +2,7 @@ name: Windows Build
 on:
   push:
     branches:
-      - xyy_tone_curve
+      - hybrid_tone_curve
   workflow_dispatch:
 
 env:
