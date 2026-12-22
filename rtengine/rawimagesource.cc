@@ -64,7 +64,7 @@ float clipitc(float x)
     if (std::isnan(x)) {
         x = 0.1f;
     } else {
-        x = rtengine::LIM(x, 0.1f, 65534.9f);//White balance Itcwb - limit values 
+        x = rtengine::LIM(x, 0.1f, 65534.9f);//White balance Itcwb - limit values
     }
     return x;
 }
@@ -2690,7 +2690,7 @@ void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, con
 /*
     Copyright (c) Ingo Weyrich  2020 (heckflosse67@gmx.de)
 */
-        
+
         if (ri->getSensorType() == ST_BAYER) {
             getMinValsBayer(rawData, ri->zeroIsBad());
         } else {
@@ -2792,7 +2792,7 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
             black_lev[2] = raw.xtranssensor.blackblue; //B
             black_lev[3] = raw.xtranssensor.blackgreen; //G2  (set, only used with a Bayer filter)
         }
- 
+
         isMono = RAWParams::XTransSensor::getMethodString(RAWParams::XTransSensor::Method::MONO) == raw.xtranssensor.method;
     }
 
@@ -3802,37 +3802,41 @@ void RawImageSource::HLRecovery_blend(float* rin, float* gin, float* bin, int wi
 
 void RawImageSource::HLRecovery_Luminance(float* rin, float* gin, float* bin, float* rout, float* gout, float* bout, int width, float maxval)
 {
+    constexpr double eps2 = 0.5 * 0.5;
+    const double maxd = static_cast<double>(maxval);
 
-    for (int i = 0; i < width; i++) {
-        float r = rin[i], g = gin[i], b = bin[i];
+    for (int i = 0; i < width; ++i) {
+        const double r = static_cast<double>(rin[i]);
+        const double g = static_cast<double>(gin[i]);
+        const double b = static_cast<double>(bin[i]);
 
-        if (r > maxval || g > maxval || b > maxval) {
-            float ro = min(r, maxval);
-            float go = min(g, maxval);
-            float bo = min(b, maxval);
-            double L = r + g + b;
-            double C = 1.732050808 * (r - g);
-            double H = 2 * b - r - g;
-            double Co = 1.732050808 * (ro - go);
-            double Ho = 2 * bo - ro - go;
-
-            if (r != g && g != b) {
-                double ratio = std::sqrt((Co * Co + Ho * Ho) / (C * C + H * H));
-                C *= ratio;
-                H *= ratio;
-            }
-
-            float rr = L / 3.0 - H / 6.0 + C / 3.464101615;
-            float gr = L / 3.0 - H / 6.0 - C / 3.464101615;
-            float br = L / 3.0 + H / 3.0;
-            rout[i] = rr;
-            gout[i] = gr;
-            bout[i] = br;
-        } else {
+        if (r <= maxd && g <= maxd && b <= maxd) {
             rout[i] = rin[i];
             gout[i] = gin[i];
             bout[i] = bin[i];
+            continue;
         }
+
+        const double y  = (r + g + b) / 3.0;
+        const double cr = r - y;
+        const double cg = g - y;
+        const double cb = b - y;
+        const double c2 = cr * cr + cg * cg + cb * cb;
+
+        const double ro = std::min(r, maxd);
+        const double go = std::min(g, maxd);
+        const double bo = std::min(b, maxd);
+        const double yo = (ro + go + bo) / 3.0;
+        const double cro = ro - yo;
+        const double cgo = go - yo;
+        const double cbo = bo - yo;
+        const double co2 = cro * cro + cgo * cgo + cbo * cbo;
+
+        const double k = (c2 > eps2) ? std::min(1.0, std::sqrt(co2 / c2)) : 0.0;
+
+        rout[i] = static_cast<float>(0.5 * (y + k * cr + ro));
+        gout[i] = static_cast<float>(0.5 * (y + k * cg + go));
+        bout[i] = static_cast<float>(0.5 * (y + k * cb + bo));
     }
 }
 
@@ -6265,7 +6269,7 @@ void RawImageSource::ItcWB(bool extra, double &tempref, double &greenref, double
             if (settings->verbose) {
                 printf("size rgb loc - bfh=%i bfw=%i repref=%i\n", bfh, bfw, repref);
             }
-            
+
 #ifdef _OPENMP
             #pragma omp parallel for
 #endif
